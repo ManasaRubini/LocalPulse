@@ -894,87 +894,142 @@ def ai_chat(payload: dict):
 
 
 # =========================================================
-# NEARBY OVERPASS SERVICES WITH RESILIENT FALLBACK
+# NEARBY OVERPASS SERVICES (REAL OSM DATA, MULTI-MIRROR)
 # =========================================================
+OVERPASS_MIRRORS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",
+]
+
+OVERPASS_TAG_MAP = {
+    "hospital": [("amenity", "hospital"), ("healthcare", "hospital")],
+    "police": [("amenity", "police")],
+    "fire": [("amenity", "fire_station")],
+    "water": [
+        ("office", "water_utility"),
+        ("man_made", "water_works"),
+        ("man_made", "water_tower"),
+        ("amenity", "drinking_water"),
+    ],
+    "waste": [
+        ("amenity", "waste_disposal"),
+        ("amenity", "recycling"),
+        ("amenity", "waste_transfer_station"),
+    ],
+}
+
+OVERPASS_DEFAULT_NAME = {
+    "hospital": "Hospital",
+    "police": "Police Station",
+    "fire": "Fire & Rescue Station",
+    "water": "Water Utility Point",
+    "waste": "Waste & Recycling Point",
+}
+
+
 @app.get("/nearby")
 def nearby(type: str, lat: float, lon: float, radius_km: float = 10):
-    key = f"{type}-{round(lat, 3)}-{round(lon, 3)}-{radius_km}"
+    clean_type = type.strip().lower()
+    radius_km = max(1.0, min(float(radius_km), 50.0))
+    key = f"{clean_type}-{round(lat, 3)}-{round(lon, 3)}-{round(radius_km, 1)}"
 
     if key in cache:
         return cache[key]
 
-    tag_map = {
-        "hospital": "amenity=hospital",
-        "police": "amenity=police",
-        "fire": "amenity=fire_station",
-        "water": "office=water_utility",
-        "waste": "amenity=waste_disposal"
+    tags = OVERPASS_TAG_MAP.get(clean_type)
+    if not tags:
+        return []
+
+    radius_m = int(radius_km * 1000)
+    clauses = []
+    for k, v in tags:
+        clauses.append(f'  node["{k}"="{v}"](around:{radius_m},{lat},{lon});')
+        clauses.append(f'  way["{k}"="{v}"](around:{radius_m},{lat},{lon});')
+        clauses.append(f'  relation["{k}"="{v}"](around:{radius_m},{lat},{lon});')
+
+    query = f"[out:json][timeout:15];\n(\n" + "\n".join(clauses) + "\n);\nout center 80;"
+    headers = {
+        "User-Agent": "NammaCity-CivicApp/2.0 (https://github.com/ManasaRubini/LocalPulse)",
+        "Accept": "application/json",
     }
 
-    tag = tag_map.get(type, "amenity=hospital")
-    k, v = tag.split("=")
+    for mirror in OVERPASS_MIRRORS:
+        try:
+            res = requests.post(
+                mirror,
+                data={"data": query},
+                headers=headers,
+                timeout=12,
+            )
 
-    query = f"""
-    [out:json][timeout:15];
-    (
-      node["{k}"="{v}"](around:{radius_km * 1000},{lat},{lon});
-      way["{k}"="{v}"](around:{radius_km * 1000},{lat},{lon});
-    );
-    out center;
-    """
+            content_type = res.headers.get("Content-Type", "")
+            if res.status_code != 200 or "json" not in content_type.lower():
+                print(
+                    f"[nearby] Mirror {mirror} returned status={res.status_code} "
+                    f"content_type={content_type} for {clean_type}",
+                    flush=True,
+                )
+                continue
 
-    try:
-        headers = {
-            "User-Agent": "LocalPulse-App/2.0",
-            "Accept": "application/json"
-        }
-
-        res = requests.post(
-            "https://overpass-api.de/api/interpreter",
-            data={"data": query},
-            headers=headers,
-            timeout=12
-        )
-
-        if res.status_code == 200 and "json" in res.headers.get("Content-Type", ""):
             data = res.json()
+            seen = set()
             result = []
+            default_label = OVERPASS_DEFAULT_NAME.get(clean_type, f"{clean_type.capitalize()} Point")
+
             for e in data.get("elements", []):
                 lat2 = e.get("lat") or (e.get("center") or {}).get("lat")
                 lon2 = e.get("lon") or (e.get("center") or {}).get("lon")
                 if lat2 is None or lon2 is None:
                     continue
-                dist = haversine_km(lat, lon, float(lat2), float(lon2))
-                if dist <= radius_km:
-                    result.append({
-                        "lat": float(lat2),
-                        "lon": float(lon2),
-                        "name": e.get("tags", {}).get("name", f"Local {type.capitalize()} Center"),
-                        "type": type,
-                        "distance_km": dist
-                    })
+
+                lat2_f = float(lat2)
+                lon2_f = float(lon2)
+                dist = haversine_km(lat, lon, lat2_f, lon2_f)
+                if dist > radius_km:
+                    continue
+
+                dedup_key = (round(lat2_f, 4), round(lon2_f, 4))
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+
+                osm_tags = e.get("tags", {}) or {}
+                name = (
+                    osm_tags.get("name")
+                    or osm_tags.get("name:en")
+                    or osm_tags.get("operator")
+                    or default_label
+                )
+                result.append({
+                    "lat": lat2_f,
+                    "lon": lon2_f,
+                    "name": name,
+                    "type": clean_type,
+                    "distance_km": dist,
+                    "address": osm_tags.get("addr:full") or osm_tags.get("addr:street") or "",
+                    "phone": osm_tags.get("phone") or osm_tags.get("contact:phone") or "",
+                    "source": "osm",
+                })
 
             result.sort(key=lambda x: x["distance_km"])
-            if result:
-                cache[key] = result[:50]
-                return cache[key]
+            trimmed = result[:50]
+            if trimmed:
+                cache[key] = trimmed
+            return trimmed
 
-    except Exception:
-        pass
+        except Exception as exc:
+            print(f"[nearby] Mirror {mirror} failed for {clean_type}: {exc}", flush=True)
+            continue
 
-    fallback_data = [
-        {"lat": lat + 0.005, "lon": lon + 0.004, "name": f"City {type.capitalize()} Station", "type": type, "distance_km": 0.8},
-        {"lat": lat - 0.008, "lon": lon - 0.006, "name": f"Central District {type.capitalize()}", "type": type, "distance_km": 1.4},
-        {"lat": lat + 0.012, "lon": lon - 0.003, "name": f"Metro {type.capitalize()} Care", "type": type, "distance_km": 2.1}
-    ]
-    cache[key] = fallback_data
-    return fallback_data
+    # Do NOT return fake offset coordinates or cache failures
+    return []
 
 
 @app.get("/search")
 def search(q: str):
     url = "https://nominatim.openstreetmap.org/search"
-    headers = {"User-Agent": "LocalPulse/2.0"}
+    headers = {"User-Agent": "NammaCity-CivicApp/2.0"}
     params = {"q": q, "format": "json", "limit": 1}
 
     try:

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:http/http.dart' as http;
 import 'package:geolocator/geolocator.dart';
 import '../models/issue_model.dart';
@@ -281,25 +282,193 @@ class ApiService {
   // ==========================================
   // EXPLORE & NEARBY OVERPASS SERVICES
   // ==========================================
+  static const List<String> _overpassMirrors = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+  ];
+
+  static const Map<String, List<List<String>>> _overpassTagMap = {
+    'hospital': [
+      ['amenity', 'hospital'],
+      ['healthcare', 'hospital'],
+    ],
+    'police': [
+      ['amenity', 'police'],
+    ],
+    'fire': [
+      ['amenity', 'fire_station'],
+    ],
+    'water': [
+      ['office', 'water_utility'],
+      ['man_made', 'water_works'],
+      ['man_made', 'water_tower'],
+      ['amenity', 'drinking_water'],
+    ],
+    'waste': [
+      ['amenity', 'waste_disposal'],
+      ['amenity', 'recycling'],
+      ['amenity', 'waste_transfer_station'],
+    ],
+  };
+
+  static const Map<String, String> _overpassDefaultNames = {
+    'hospital': 'Hospital',
+    'police': 'Police Station',
+    'fire': 'Fire & Rescue Station',
+    'water': 'Water Utility Point',
+    'waste': 'Waste & Recycling Point',
+  };
+
+  static double _haversineKm(double lat1, double lon1, double lat2, double lon2) {
+    const double r = 6371.0;
+    final dLat = (lat2 - lat1) * math.pi / 180.0;
+    final dLon = (lon2 - lon1) * math.pi / 180.0;
+    final a = math.sin(dLat / 2) * math.sin(dLat / 2) +
+        math.cos(lat1 * math.pi / 180.0) *
+            math.cos(lat2 * math.pi / 180.0) *
+            math.sin(dLon / 2) *
+            math.sin(dLon / 2);
+    final c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a));
+    return double.parse((r * c).toStringAsFixed(2));
+  }
+
+  static bool _isLegacyFakeFallback(List<dynamic> items, String type) {
+    if (items.isEmpty) return false;
+    final cap = type.isNotEmpty
+        ? '${type[0].toUpperCase()}${type.substring(1).toLowerCase()}'
+        : '';
+    final legacyNames = {
+      'City $cap Station',
+      'Central District $cap',
+      'Metro $cap Care',
+      'City $type Center',
+      'District $type Wing',
+    };
+    return items.every((item) {
+      if (item is! Map) return false;
+      if (item['source'] == 'osm') return false;
+      final name = item['name']?.toString() ?? '';
+      return legacyNames.contains(name);
+    });
+  }
+
+  static Future<List<dynamic>> _fetchOverpassDirectly({
+    required String type,
+    required double lat,
+    required double lon,
+    required double radiusKm,
+  }) async {
+    final tags = _overpassTagMap[type];
+    if (tags == null || tags.isEmpty) return [];
+
+    final radiusM = (radiusKm * 1000).round();
+    final buffer = StringBuffer('[out:json][timeout:15];\n(\n');
+    for (final pair in tags) {
+      buffer.writeln('  node["${pair[0]}"="${pair[1]}"](around:$radiusM,$lat,$lon);');
+      buffer.writeln('  way["${pair[0]}"="${pair[1]}"](around:$radiusM,$lat,$lon);');
+      buffer.writeln('  relation["${pair[0]}"="${pair[1]}"](around:$radiusM,$lat,$lon);');
+    }
+    buffer.write(');\nout center 80;');
+    final query = buffer.toString();
+
+    for (final mirror in _overpassMirrors) {
+      try {
+        final response = await http
+            .post(
+              Uri.parse(mirror),
+              headers: {
+                'User-Agent': 'NammaCity-CivicApp/2.0',
+                'Accept': 'application/json',
+              },
+              body: {'data': query},
+            )
+            .timeout(const Duration(seconds: 12));
+
+        final contentType = response.headers['content-type'] ?? '';
+        if (response.statusCode != 200 || !contentType.toLowerCase().contains('json')) {
+          continue;
+        }
+
+        final decoded = jsonDecode(response.body);
+        final elements = (decoded is Map ? decoded['elements'] : null) as List<dynamic>? ?? [];
+        final seen = <String>{};
+        final results = <Map<String, dynamic>>[];
+        final defaultLabel = _overpassDefaultNames[type] ?? 'Civic Point';
+
+        for (final e in elements) {
+          if (e is! Map) continue;
+          final center = e['center'] is Map ? e['center'] as Map : null;
+          final latRaw = e['lat'] ?? center?['lat'];
+          final lonRaw = e['lon'] ?? center?['lon'];
+          if (latRaw == null || lonRaw == null) continue;
+
+          final lat2 = double.tryParse(latRaw.toString());
+          final lon2 = double.tryParse(lonRaw.toString());
+          if (lat2 == null || lon2 == null) continue;
+
+          final dist = _haversineKm(lat, lon, lat2, lon2);
+          if (dist > radiusKm) continue;
+
+          final dedupKey = '${lat2.toStringAsFixed(4)},${lon2.toStringAsFixed(4)}';
+          if (!seen.add(dedupKey)) continue;
+
+          final osmTags = e['tags'] is Map ? e['tags'] as Map : const {};
+          final name = (osmTags['name'] ?? osmTags['name:en'] ?? osmTags['operator'] ?? defaultLabel).toString();
+
+          results.add({
+            'lat': lat2,
+            'lon': lon2,
+            'name': name,
+            'type': type,
+            'distance_km': dist,
+            'address': (osmTags['addr:full'] ?? osmTags['addr:street'] ?? '').toString(),
+            'phone': (osmTags['phone'] ?? osmTags['contact:phone'] ?? '').toString(),
+            'source': 'osm',
+          });
+        }
+
+        results.sort((a, b) => (a['distance_km'] as double).compareTo(b['distance_km'] as double));
+        return results.take(50).toList();
+      } catch (_) {
+        continue;
+      }
+    }
+
+    return [];
+  }
+
   static Future<List<dynamic>> getNearbyServices({
     required String type,
     required double lat,
     required double lon,
+    double radiusKm = 10.0,
   }) async {
+    final cleanType = type.trim().toLowerCase();
+
+    // 1. Try backend /nearby endpoint first
     try {
-      final response = await http.get(
-        Uri.parse('$baseUrl/nearby?type=$type&lat=$lat&lon=$lon'),
-      ).timeout(const Duration(seconds: 10));
+      final response = await http
+          .get(
+            Uri.parse('$baseUrl/nearby?type=$cleanType&lat=$lat&lon=$lon&radius_km=$radiusKm'),
+          )
+          .timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200) {
-        return jsonDecode(response.body);
+        final decoded = jsonDecode(response.body);
+        if (decoded is List && decoded.isNotEmpty && !_isLegacyFakeFallback(decoded, cleanType)) {
+          return decoded;
+        }
       }
     } catch (_) {}
 
-    return [
-      {"lat": lat + 0.004, "lon": lon + 0.003, "name": "City $type Center", "type": type, "distance_km": 0.6},
-      {"lat": lat - 0.007, "lon": lon - 0.005, "name": "District $type Wing", "type": type, "distance_km": 1.2},
-    ];
+    // 2. Query OpenStreetMap Overpass directly from device (bypasses blocked cloud IPs)
+    final directResults = await _fetchOverpassDirectly(
+      type: cleanType,
+      lat: lat,
+      lon: lon,
+      radiusKm: radiusKm,
+    );
+    return directResults;
   }
 
   static Future<Position> getCurrentLocation() async {
