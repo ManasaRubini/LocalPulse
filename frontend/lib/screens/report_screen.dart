@@ -164,6 +164,18 @@ class _ReportScreenState extends State<ReportScreen> {
           ],
         ),
       );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            ApiService.lastCreateIssueError ?? "Failed to submit report. Please try again.",
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+          ),
+          backgroundColor: AppColors.alert,
+          duration: const Duration(seconds: 5),
+        ),
+      );
     }
   }
 

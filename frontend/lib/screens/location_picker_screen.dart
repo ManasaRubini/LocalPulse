@@ -84,7 +84,7 @@ class _LocationPickerScreenState extends State<LocationPickerScreen> {
               children: [
                 TileLayer(
                   urlTemplate: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-                  userAgentPackageName: "com.localpulse.app",
+                  userAgentPackageName: "com.nammacity.app",
                 ),
                 MarkerLayer(
                   markers: [

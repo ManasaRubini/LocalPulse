@@ -79,24 +79,27 @@ class _ExploreScreenState extends State<ExploreScreen> {
     } catch (_) {}
   }
 
-  Future<void> _openDirections(double lat, double lon) async {
-    final Uri url = Uri.parse("https://www.google.com/maps/search/?api=1&query=$lat,$lon");
+  Future<void> _openDirections(double lat, double lon, {String? label}) async {
+    final Uri mapsUrl = Uri.parse(
+      "https://www.google.com/maps/dir/?api=1&destination=$lat,$lon&travelmode=driving",
+    );
+    final encodedLabel = Uri.encodeComponent(label ?? "Destination");
+    final Uri geoUrl = Uri.parse("geo:$lat,$lon?q=$lat,$lon($encodedLabel)");
+
     try {
-      if (await canLaunchUrl(url)) {
-        await launchUrl(url, mode: LaunchMode.externalApplication);
-      } else {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text("Directions coordinates: $lat, $lon")),
-          );
-        }
-      }
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text("Coordinates: $lat, $lon")),
-        );
-      }
+      final launched = await launchUrl(mapsUrl, mode: LaunchMode.externalApplication);
+      if (launched) return;
+    } catch (_) {}
+
+    try {
+      final launched = await launchUrl(geoUrl, mode: LaunchMode.externalApplication);
+      if (launched) return;
+    } catch (_) {}
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("Could not open Maps. Coordinates: $lat, $lon")),
+      );
     }
   }
 
@@ -730,7 +733,8 @@ class _ExploreScreenState extends State<ExploreScreen> {
                           onPressed: () {
                             final lat = double.tryParse((selectedItem["lat"] ?? selectedItem["latitude"]).toString()) ?? 0;
                             final lon = double.tryParse((selectedItem["lon"] ?? selectedItem["longitude"]).toString()) ?? 0;
-                            _openDirections(lat, lon);
+                            final label = (selectedItem["name"] ?? selectedItem["title"])?.toString();
+                            _openDirections(lat, lon, label: label);
                           },
                           icon: const Icon(Icons.directions_rounded, size: 18),
                           label: const Text(

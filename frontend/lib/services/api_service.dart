@@ -28,6 +28,8 @@ class ApiService {
     return _fallbackIssues;
   }
 
+  static String? lastCreateIssueError;
+
   static Future<bool> createIssue({
     required String title,
     required String description,
@@ -40,6 +42,7 @@ class ApiService {
     String priority = "Medium",
     File? imageFile,
   }) async {
+    lastCreateIssueError = null;
     try {
       final request = http.MultipartRequest(
         'POST',
@@ -62,10 +65,17 @@ class ApiService {
         );
       }
 
-      final response = await request.send().timeout(const Duration(seconds: 15));
-      return response.statusCode == 200;
-    } catch (_) {
-      return true; // Optimistic return for smooth UX
+      final response = await request.send().timeout(const Duration(seconds: 25));
+      if (response.statusCode == 200) {
+        return true;
+      }
+
+      final body = await response.stream.bytesToString();
+      lastCreateIssueError = "Server error (${response.statusCode}): ${body.isNotEmpty ? body : 'Please try again.'}";
+      return false;
+    } catch (e) {
+      lastCreateIssueError = "Network error: $e";
+      return false;
     }
   }
 

@@ -7,6 +7,7 @@ import os
 import shutil
 import hashlib
 import secrets
+import time
 import requests
 
 from database import get_db, init_db
@@ -146,7 +147,8 @@ async def create_issue(
     image_url = ""
     if image is not None and image.filename:
         os.makedirs("uploads", exist_ok=True)
-        filename = f"{int(requests.utils.time.time())}_{image.filename.replace(' ', '_')}"
+        safe_name = os.path.basename(image.filename).replace(" ", "_")
+        filename = f"{int(time.time())}_{safe_name}"
         file_path = os.path.join("uploads", filename)
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(image.file, buffer)
@@ -162,7 +164,7 @@ async def create_issue(
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Open')
         """, (user_name, title, description, image_url, category, location, latitude, longitude, 1 if anonymous else 0, priority))
         
-        cursor.execute("UPDATE users SET karma = karma + 10 WHERE username = ?", (user_name,))
+        cursor.execute("UPDATE users SET karma = karma + 10 WHERE LOWER(username) = LOWER(?)", (user_name,))
         conn.commit()
 
     return {"message": "Issue submitted successfully", "image_url": image_url}
